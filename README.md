@@ -4,7 +4,7 @@
 [![Models: Apache-2.0](https://img.shields.io/badge/models-Apache--2.0-green.svg)](./THIRD_PARTY_NOTICES.md)
 [![Runtime: onnxruntime-web](https://img.shields.io/badge/runtime-onnxruntime--web%20WASM-orange.svg)](./THIRD_PARTY_NOTICES.md)
 
-**라이브 데모: https://poeticecho.github.io/plate-ocr/**
+**라이브 데모: https://poeticecho.github.io/plate-orc/**
 
 PaddleOCR **PP-OCRv5 Korean ONNX** 모델(`PP-OCRv5_mobile_det` + `korean_PP-OCRv5_mobile_rec`)을
 **ONNX Runtime Web(WASM/SIMD)** 으로 브라우저 안에서만 실행하는 독립 ES 모듈과 데모 웹앱입니다.
