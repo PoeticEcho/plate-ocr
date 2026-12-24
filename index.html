@@ -66,6 +66,35 @@
           </div>
 
           <div id="busyChip" class="busy-chip" hidden><span class="mini-spinner"></span>인식 중…</div>
+
+          <!-- 카메라 뷰파인더 UI (카메라 켜졌을 때만 표시) -->
+          <div id="camTools" class="cam-tools" hidden>
+            <div id="camZoom" class="cam-zoom" hidden>
+              <button id="zoomOutBtn" class="cam-tool-btn" type="button" aria-label="축소">−</button>
+              <span id="zoomLabel" class="cam-zoom-label">1배</span>
+              <button id="zoomInBtn" class="cam-tool-btn" type="button" aria-label="확대">+</button>
+            </div>
+            <button id="torchBtn" class="cam-tool-btn cam-torch" type="button" hidden aria-pressed="false" aria-label="손전등" title="손전등">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2 4.5 13.5H11l-1 8.5 8.5-11.5H12z"/></svg>
+            </button>
+          </div>
+          <div id="guide" class="guide" hidden aria-hidden="true">
+            <i class="corner tl"></i><i class="corner tr"></i><i class="corner bl"></i><i class="corner br"></i>
+          </div>
+          <div id="pauseOverlay" class="pause-overlay" hidden>
+            <div class="pause-card">
+              <span class="pause-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg></span>
+              <span class="pause-title">일시정지</span>
+              <small>화면을 탭하면 계속 스캔합니다</small>
+            </div>
+          </div>
+          <div id="scanBar" class="scan-bar" hidden>
+            <div class="scan-status">
+              <div id="scanPlate" class="scan-plate" aria-live="polite">번호판을 찾는 중…</div>
+              <div id="scanHint" class="scan-hint">번호판을 틀에 맞추세요. 화면을 눌러 멈출 수 있어요</div>
+            </div>
+            <button id="scanManualBtn" class="scan-manual" type="button">직접 입력</button>
+          </div>
         </div>
 
         <div class="controls">
@@ -81,6 +110,10 @@
             <button id="pasteBtn" class="btn" disabled>
               <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="4" width="12" height="17" rx="2.5"/><path d="M9 4.5h6v2.5H9z"/></svg>
               붙여넣기
+            </button>
+            <button id="manualBtn" class="btn" disabled>
+              <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h4l10-10-4-4L4 16z"/><path d="m13.5 6.5 4 4"/></svg>
+              직접 입력
             </button>
             <input id="fileInput" type="file" accept="image/*" hidden>
           </div>
@@ -119,6 +152,13 @@
               <button id="clearHistBtn" class="link-btn danger" disabled title="히스토리 지우기">지우기</button>
             </div>
           </div>
+          <div id="histTools" class="hist-tools" hidden>
+            <div class="segmented seg-sm" role="group" aria-label="기록 기간 필터">
+              <button id="histAllBtn" class="seg active" type="button" aria-pressed="true">전체</button>
+              <button id="histTodayBtn" class="seg" type="button" aria-pressed="false">오늘</button>
+            </div>
+            <input id="histSearch" class="hist-search" type="search" placeholder="번호 검색" aria-label="기록 번호 검색" autocomplete="off" enterkeyhint="search">
+          </div>
           <div id="textList" class="list-area scroll-area" aria-live="polite"></div>
           <div id="historyList" class="list-area scroll-area" hidden></div>
         </section>
@@ -129,8 +169,24 @@
       <span class="foot-long">PP-OCRv5 Korean ONNX (Apache-2.0)</span><span class="sep foot-long">·</span>
       <span class="foot-long">ONNX Runtime Web (MIT)</span><span class="sep foot-long">·</span>
       <span class="foot-short">PP-OCRv5 ONNX (Apache-2.0) ·</span>
-      <a href="https://github.com/PoeticEcho/plate-orc" target="_blank" rel="noopener">GitHub 저장소</a>
+      <a href="https://github.com/PoeticEcho/plate-ocr" target="_blank" rel="noopener">GitHub 저장소</a>
     </footer>
+  </div>
+
+  <div id="manualModal" class="modal" hidden role="dialog" aria-modal="true" aria-labelledby="manualTitle">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="manualTitle">번호 직접 입력</h3>
+        <button id="manualClose" class="modal-x" type="button" aria-label="닫기">✕</button>
+      </div>
+      <p class="modal-sub">인식되지 않을 때 번호판을 직접 입력해 기록에 추가합니다.</p>
+      <input id="manualInput" class="modal-input" type="text" placeholder="예: 123가4567" autocomplete="off" maxlength="16" autocapitalize="off" spellcheck="false" aria-describedby="manualMsg">
+      <p id="manualMsg" class="modal-msg" hidden></p>
+      <div class="modal-actions">
+        <button id="manualCancel" class="btn" type="button">취소</button>
+        <button id="manualAdd" class="btn btn-primary" type="button">기록에 추가</button>
+      </div>
+    </div>
   </div>
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>

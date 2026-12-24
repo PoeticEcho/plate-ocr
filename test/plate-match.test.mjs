@@ -1,6 +1,10 @@
 // Run: node test/plate-match.test.mjs  (no dependencies)
 import assert from 'node:assert/strict';
-import { cleanOcrText, decodePlateText, findPlates, buildChars, decodeCTC } from '../plate-ocr.js';
+import {
+  cleanOcrText, decodePlateText, findPlates, buildChars, decodeCTC,
+  classifyPlateBox, isStackedPair,
+} from '../plate-ocr.js';
+import { createScanVoter } from '../scan-vote.js';
 
 let passed = 0;
 function check(name, fn) {
@@ -108,6 +112,117 @@ check('decodeCTC: collapse repeats and drop blanks', () => {
   const r = decodeCTC(logits, T, C, chars);
   assert.equal(r.text, '12가');
   assert.ok(r.confidence > 0.99);
+});
+
+check('classifyPlateBox: keeps plate-like boxes, drops extreme noise', () => {
+  const img = [1280, 720];
+  assert.equal(classifyPlateBox({ w: 446, h: 91 }, ...img).keep, true);   // full plate
+  assert.equal(classifyPlateBox({ w: 145, h: 32 }, ...img).keep, true);   // far small plate
+  assert.equal(classifyPlateBox({ w: 106, h: 66 }, ...img).keep, true);   // 서울 (2-char region)
+  assert.equal(classifyPlateBox({ w: 188, h: 89 }, ...img).keep, true);   // 2-row upper part
+  assert.deepEqual(classifyPlateBox({ w: 43, h: 43 }, ...img), { keep: false, reason: 'square' });
+  assert.deepEqual(classifyPlateBox({ w: 14, h: 13 }, ...img), { keep: false, reason: 'square' });
+  assert.equal(classifyPlateBox({ w: 1200, h: 40 }, ...img).reason, 'thin-line');
+  assert.equal(classifyPlateBox({ w: 14, h: 8 }, ...img).reason, 'tiny');     // < 10px short side
+  assert.equal(classifyPlateBox({ w: 50, h: 8 }, ...img).reason, 'tiny');     // aspect ok, short side tiny
+  assert.equal(classifyPlateBox({ w: 0, h: 0 }, ...img).keep, false);
+});
+
+check('isStackedPair: vertical neighbours only', () => {
+  const upper = { text: '45나', bbox: { x: 548, y: 366, w: 188, h: 89 } };
+  const lower = { text: '6789', bbox: { x: 535, y: 444, w: 210, h: 91 } };
+  assert.equal(isStackedPair(upper, lower), true);
+  assert.equal(isStackedPair(lower, upper), false); // not top→bottom
+  // same line side by side → not stacked
+  assert.equal(isStackedPair(upper, { text: '6789', bbox: { x: 760, y: 370, w: 210, h: 91 } }), false);
+  // far below → not adjacent
+  assert.equal(isStackedPair(upper, { text: '6789', bbox: { x: 548, y: 640, w: 210, h: 91 } }), false);
+  // no x-overlap → not a pair
+  assert.equal(isStackedPair(upper, { text: '6789', bbox: { x: 1000, y: 444, w: 210, h: 91 } }), false);
+  // very different heights → not a pair
+  assert.equal(isStackedPair(upper, { text: '6789', bbox: { x: 548, y: 460, w: 210, h: 30 } }), false);
+});
+
+check('findPlates: stacked two-row plate 45나 + 6789 → 45나6789', () => {
+  const texts = [
+    { text: '45나', confidence: 0.998, detScore: 0.99, line: 0, bbox: { x: 548, y: 366, w: 188, h: 89 }, box: [[548, 366], [736, 366], [736, 455], [548, 455]] },
+    { text: '6789', confidence: 1.0, detScore: 0.992, line: 1, bbox: { x: 535, y: 444, w: 210, h: 91 }, box: [[535, 444], [745, 444], [745, 535], [535, 535]] },
+  ];
+  const plates = findPlates(texts);
+  assert.equal(plates.length, 1);
+  assert.equal(plates[0].plate, '45나6789');
+  assert.equal(plates[0].format, 'old');
+  assert.deepEqual(plates[0].boxIndices, [0, 1]);
+  assert.ok(plates[0].confidence > 0.99);
+});
+
+check('findPlates: stacked pair ignores an unrelated middle box and false pairs', () => {
+  const texts = [
+    { text: '45나', confidence: 0.99, detScore: 0.99, line: 0, bbox: { x: 548, y: 366, w: 188, h: 89 } },
+    { text: 'o', confidence: 0.45, detScore: 0.84, line: 0, bbox: { x: 877, y: 444, w: 14, h: 13 } },
+    { text: '6789', confidence: 1.0, detScore: 0.99, line: 1, bbox: { x: 535, y: 444, w: 210, h: 91 } },
+  ];
+  const plates = findPlates(texts);
+  assert.equal(plates[0].plate, '45나6789');
+  assert.deepEqual(plates[0].boxIndices.slice().sort(), [0, 2]);
+  // stacked text that is not a plate stays unmatched
+  const notPlate = findPlates([
+    { text: '주차', confidence: 0.99, detScore: 0.99, line: 0, bbox: { x: 100, y: 100, w: 90, h: 50 } },
+    { text: '안내', confidence: 0.99, detScore: 0.99, line: 1, bbox: { x: 100, y: 160, w: 90, h: 50 } },
+  ]);
+  assert.equal(notPlate.length, 0);
+});
+
+check('scan voter: confirmAfter=2 inside a 6-frame window', () => {
+  let t = 1000;
+  const voter = createScanVoter({ now: () => t });
+  eq(voter.config, { confirmAfter: 2, windowSize: 6, cooldownMs: 8000 });
+  let v = voter.push('123가4567');
+  assert.equal(v.status, 'pending');
+  assert.equal(v.count, 1);
+  assert.equal(v.need, 2);
+  assert.equal(v.confirmed, false);
+  v = voter.push('123가4567');
+  assert.equal(v.status, 'confirmed');
+  assert.equal(v.confirmed, true);
+  assert.equal(v.count, 2);
+  // same plate again within cooldown → suppressed
+  t += 400;
+  v = voter.push('123가4567');
+  assert.equal(v.status, 'cooldown');
+  assert.equal(v.confirmed, false);
+  assert.equal(v.inCooldown, true);
+});
+
+check('scan voter: window ages out misses and reverts to pending', () => {
+  let t = 0;
+  const voter = createScanVoter({ now: () => t });
+  voter.push('45나6789');
+  voter.push('');
+  voter.push('');
+  voter.push('');
+  voter.push('');
+  voter.push(''); // first read is now out of the 6-frame window
+  const v = voter.push('45나6789');
+  assert.equal(v.status, 'pending');
+  assert.equal(v.count, 1);
+});
+
+check('scan voter: a different plate confirms independently; cooldown expires', () => {
+  let t = 0;
+  const voter = createScanVoter({ now: () => t });
+  voter.push('123가4567'); voter.push('123가4567');       // confirmed at t=0
+  assert.equal(voter.push('45나6789').status, 'pending');
+  assert.equal(voter.push('45나6789').status, 'confirmed'); // a different plate goes through
+  t = 5000;
+  assert.equal(voter.push('45나6789').status, 'cooldown');  // still inside cooldown
+  t = 8001;
+  assert.equal(voter.push('45나6789').status, 'confirmed'); // cooldown over → may confirm again
+  // the first plate is no longer the last confirmed → it can confirm again right away
+  assert.equal(voter.push('123가4567').status, 'confirmed');
+  voter.reset();
+  eq(voter.last, null);
+  assert.equal(voter.recent.length, 0);
 });
 
 console.log(`plate-match tests: ${passed} passed`);

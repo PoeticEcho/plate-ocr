@@ -1,5 +1,6 @@
 /* plate-ocr demo app (index.html) — UI layer over plate-ocr.js */
-import { createPlateOCR, PlateOCRError } from './plate-ocr.js';
+import { createPlateOCR, PlateOCRError, decodePlateText, MODEL_VERSION } from './plate-ocr.js';
+import { createScanVoter } from './scan-vote.js';
 
 const $ = (id) => document.getElementById(id);
 const photo = $('photo');
@@ -38,6 +39,29 @@ const modePlateBtn = $('modePlate');
 const modeAllBtn = $('modeAll');
 const toastEl = $('toast');
 const dropHint = $('dropHint');
+const camTools = $('camTools');
+const camZoom = $('camZoom');
+const zoomOutBtn = $('zoomOutBtn');
+const zoomInBtn = $('zoomInBtn');
+const zoomLabel = $('zoomLabel');
+const torchBtn = $('torchBtn');
+const guide = $('guide');
+const pauseOverlay = $('pauseOverlay');
+const scanBar = $('scanBar');
+const scanPlate = $('scanPlate');
+const scanHint = $('scanHint');
+const scanManualBtn = $('scanManualBtn');
+const manualBtn = $('manualBtn');
+const manualModal = $('manualModal');
+const manualInput = $('manualInput');
+const manualMsg = $('manualMsg');
+const manualAdd = $('manualAdd');
+const manualCancel = $('manualCancel');
+const manualClose = $('manualClose');
+const histTools = $('histTools');
+const histAllBtn = $('histAllBtn');
+const histTodayBtn = $('histTodayBtn');
+const histSearch = $('histSearch');
 
 const state = {
   ocr: null,
@@ -55,6 +79,18 @@ const state = {
   frameCanvas: null,
   lastCameraPlate: '',
   lastCameraAddAt: 0,
+  voter: null,
+  cameraPaused: false,
+  manualResume: false,
+  cameraTrack: null,
+  zoomCaps: null,
+  zoomValue: 1,
+  torchSupported: false,
+  torchOn: false,
+  lastBlob: null,
+  lastBlobLabel: '',
+  histFilter: 'all',
+  histQuery: '',
   activeSample: null,
   sampleCache: new Map(),
   photoUrl: '',
@@ -131,6 +167,7 @@ function setControlsEnabled(on) {
   cameraBtn.disabled = !on;
   uploadBtn.disabled = !on;
   pasteBtn.disabled = !on;
+  manualBtn.disabled = !on;
   document.querySelectorAll('.chip').forEach((b) => { b.disabled = !on; });
   if (!on) {
     copyListBtn.disabled = true;
@@ -288,21 +325,23 @@ async function loadSample(btn) {
   }
 }
 
-async function runStillRecognize(blob, label) {
+async function runStillRecognize(blob, label, { addHistory = true } = {}) {
   if (!state.ready || !state.ocr) return;
   const token = ++state.runToken;
   setBusy(true);
   try {
     await loadPhotoFromBlob(blob);
-    const result = await state.ocr.recognize(blob, {});
+    const result = await state.ocr.recognize(blob, { fullText: state.mode === 'all' });
     if (token !== state.runToken) return;
     state.lastResult = result;
     state.lastSource = label;
+    state.lastBlob = blob;
+    state.lastBlobLabel = label;
     sourceTag.textContent = label;
     renderResultCard();
     renderList();
     drawOverlay();
-    addHistoryFromResult(result, label);
+    if (addHistory) addHistoryFromResult(result, label);
   } catch (err) {
     const msg = err && err.message ? err.message : '인식 중 오류가 발생했습니다.';
     toast(msg, 3200);
@@ -361,19 +400,24 @@ async function startCamera() {
     });
     if (!state.ready) { stream.getTracks().forEach((t) => t.stop()); return; }
     state.cameraStream = stream;
+    state.cameraTrack = stream.getVideoTracks ? (stream.getVideoTracks()[0] || null) : null;
     video.srcObject = stream;
     await video.play();
     photo.hidden = true;
     video.hidden = false;
     placeholder.style.display = 'none';
     state.cameraOn = true;
-    state.lastCameraPlate = '';
-    state.lastCameraAddAt = 0;
+    state.cameraPaused = false;
     state.lastResult = null;
     state.lastSource = '카메라';
     sourceTag.textContent = '카메라';
     cameraBtn.classList.add('btn-recording');
     cameraBtnText.textContent = '카메라 정지';
+    if (!state.voter) state.voter = createScanVoter();
+    state.voter.reset();
+    setCameraUi(true);
+    setupCameraControls();
+    resetScanStatus();
     resizeOverlay();
     clearOverlay();
     scheduleScan(120);
@@ -387,8 +431,16 @@ async function startCamera() {
 function stopCamera(keepFrame = true) {
   const wasOn = state.cameraOn;
   state.cameraOn = false;
+  state.cameraPaused = false;
   clearTimeout(state.scanTimer);
   state.scanTimer = null;
+  if (state.cameraTrack) {
+    try { state.cameraTrack.applyConstraints({ advanced: [{ torch: false }] }).catch(() => {}); } catch { /* ignore */ }
+  }
+  state.cameraTrack = null;
+  state.zoomCaps = null;
+  state.torchSupported = false;
+  state.torchOn = false;
   if (state.cameraStream) {
     try { state.cameraStream.getTracks().forEach((t) => t.stop()); } catch { /* ignore */ }
     state.cameraStream = null;
@@ -398,6 +450,8 @@ function stopCamera(keepFrame = true) {
   video.hidden = true;
   cameraBtn.classList.remove('btn-recording');
   cameraBtnText.textContent = '카메라 시작';
+  setCameraUi(false);
+  if (state.voter) state.voter.reset();
   if (wasOn && keepFrame && state.frameCanvas && state.lastResult) {
     try { showPhotoUrl(state.frameCanvas.toDataURL('image/jpeg', 0.9)); return; } catch { /* ignore */ }
   }
@@ -407,6 +461,152 @@ function stopCamera(keepFrame = true) {
     clearOverlay();
   } else if (photo.src) {
     photo.hidden = false;
+  }
+}
+
+/* ─────────────────── camera viewfinder helpers ─────────────────────── */
+
+function setCameraUi(on) {
+  stage.classList.toggle('camera-on', on);
+  camTools.hidden = !on;
+  guide.hidden = !on;
+  scanBar.hidden = !on;
+  if (!on) {
+    pauseOverlay.hidden = true;
+    stage.classList.remove('is-paused');
+    torchBtn.classList.remove('is-on');
+    torchBtn.setAttribute('aria-pressed', 'false');
+  }
+}
+
+function resetScanStatus() {
+  scanPlate.classList.remove('is-pending', 'is-confirmed');
+  scanPlate.textContent = '번호판을 찾는 중…';
+  updateScanHint();
+}
+
+function updateScanHint() {
+  scanHint.textContent = state.cameraPaused
+    ? '일시정지 중 · 화면을 탭하면 다시 스캔합니다'
+    : '번호판을 틀에 맞추세요. 화면을 눌러 멈출 수 있어요';
+}
+
+function setupCameraControls() {
+  const track = state.cameraTrack;
+  state.zoomCaps = null;
+  state.torchSupported = false;
+  state.torchOn = false;
+  let caps = null;
+  try { caps = track && track.getCapabilities ? track.getCapabilities() : null; } catch { caps = null; }
+  const z = caps && caps.zoom;
+  if (z && Number.isFinite(z.min) && Number.isFinite(z.max) && z.max > z.min) {
+    let settings = null;
+    try { settings = track.getSettings ? track.getSettings() : null; } catch { settings = null; }
+    const cur = settings && Number.isFinite(settings.zoom) ? settings.zoom : z.min;
+    state.zoomCaps = { min: z.min, max: z.max, step: Math.max(z.step || 0, (z.max - z.min) / 8) };
+    state.zoomValue = cur;
+  }
+  if (caps && caps.torch === true) state.torchSupported = true;
+  camZoom.hidden = !state.zoomCaps;
+  torchBtn.hidden = !state.torchSupported;
+  torchBtn.classList.remove('is-on');
+  torchBtn.setAttribute('aria-pressed', 'false');
+  updateZoomLabel();
+}
+
+function zoomRatio() {
+  if (!state.zoomCaps) return 1;
+  const { min } = state.zoomCaps;
+  return min > 0 ? state.zoomValue / min : state.zoomValue;
+}
+
+function updateZoomLabel() {
+  const r = zoomRatio();
+  const half = Math.round(r * 2) / 2; // display snapped to 0.5× steps (e.g. 1.9× → 2배)
+  const txt = Number.isInteger(half) ? String(Math.max(1, half)) : half.toFixed(1);
+  zoomLabel.textContent = `${txt}배`;
+  if (state.zoomCaps) {
+    zoomOutBtn.disabled = state.zoomValue <= state.zoomCaps.min + 1e-6;
+    zoomInBtn.disabled = state.zoomValue >= state.zoomCaps.max - 1e-6;
+  } else {
+    zoomOutBtn.disabled = true;
+    zoomInBtn.disabled = true;
+  }
+}
+
+async function applyZoom(delta) {
+  if (!state.zoomCaps || !state.cameraTrack) return;
+  const { min, max, step } = state.zoomCaps;
+  const next = clamp(state.zoomValue + delta * step, min, max);
+  if (next === state.zoomValue) return;
+  try {
+    await state.cameraTrack.applyConstraints({ advanced: [{ zoom: next }] });
+    state.zoomValue = next;
+  } catch {
+    state.zoomCaps = null;
+    camZoom.hidden = true;
+    toast('이 기기에서는 줌 조절을 지원하지 않습니다.');
+  }
+  updateZoomLabel();
+}
+
+async function toggleTorch() {
+  if (!state.torchSupported || !state.cameraTrack) return;
+  const next = !state.torchOn;
+  try {
+    await state.cameraTrack.applyConstraints({ advanced: [{ torch: next }] });
+    state.torchOn = next;
+    torchBtn.classList.toggle('is-on', next);
+    torchBtn.setAttribute('aria-pressed', String(next));
+  } catch {
+    state.torchSupported = false;
+    torchBtn.hidden = true;
+    toast('이 기기에서는 손전등을 켤 수 없습니다.');
+  }
+}
+
+function setCameraPaused(paused) {
+  if (!state.cameraOn) return;
+  state.cameraPaused = paused;
+  stage.classList.toggle('is-paused', paused);
+  pauseOverlay.hidden = !paused;
+  updateScanHint();
+  if (paused) {
+    clearTimeout(state.scanTimer);
+    state.scanTimer = null;
+    scanPlate.classList.remove('is-pending');
+    scanPlate.textContent = '일시정지';
+  } else {
+    scheduleScan(80);
+  }
+}
+
+function updateScanStatus(vote) {
+  if (scanBar.hidden) return;
+  scanPlate.classList.remove('is-pending', 'is-confirmed');
+  if (vote.status === 'confirmed') {
+    scanPlate.textContent = `확정 · ${vote.plate}`;
+    scanPlate.classList.add('is-confirmed');
+  } else if (vote.status === 'pending') {
+    scanPlate.textContent = `후보 확인 중 ${vote.count}/${vote.need}… ${vote.plate}`;
+    scanPlate.classList.add('is-pending');
+  } else if (vote.status === 'cooldown') {
+    scanPlate.textContent = `확정됨 · ${vote.plate}`;
+    scanPlate.classList.add('is-confirmed');
+  } else {
+    scanPlate.textContent = '번호판을 찾는 중…';
+  }
+  updateScanHint();
+}
+
+function handleCameraVote(result) {
+  const top = result.plates && result.plates[0];
+  if (!state.voter) state.voter = createScanVoter();
+  const vote = state.voter.push(top ? top.plate : '');
+  updateScanStatus(vote);
+  if (vote.status === 'confirmed') {
+    addHistoryFromResult(result, '카메라');
+    toast(`확정 · ${vote.plate}`, 1500);
   }
 }
 
@@ -437,37 +637,32 @@ function captureVideoFrame() {
 
 async function scanTick() {
   if (!state.cameraOn || !state.ready || !state.ocr) return;
+  if (state.cameraPaused) return;
   if (state.busy) { scheduleScan(150); return; }
   if (video.readyState < 2 || !video.videoWidth) { scheduleScan(200); return; }
   setBusy(true);
   try {
     const frame = captureVideoFrame();
     if (!frame) return;
-    const result = await state.ocr.recognize(frame, { maxSide: 1280 });
-    if (!state.cameraOn) return;
+    // Live frames must stay snappy: no failure retries, general-OCR toggle respected.
+    const result = await state.ocr.recognize(frame, {
+      maxSide: 1280,
+      fullText: state.mode === 'all',
+      retryOnFail: false,
+    });
+    if (!state.cameraOn || state.cameraPaused) return;
     state.lastResult = result;
     state.lastSource = '카메라';
     sourceTag.textContent = '카메라';
     renderResultCard();
     renderList();
     drawOverlay();
-    maybeAddCameraHistory(result);
+    handleCameraVote(result);
   } catch (err) {
     console.warn('[plate-ocr] scan error:', err);
   } finally {
     setBusy(false);
-    if (state.cameraOn) scheduleScan(250);
-  }
-}
-
-function maybeAddCameraHistory(result) {
-  const plate = result.plates[0] ? result.plates[0].plate : '';
-  if (!plate) return;
-  const now = Date.now();
-  if (plate !== state.lastCameraPlate || now - state.lastCameraAddAt > 8000) {
-    state.lastCameraPlate = plate;
-    state.lastCameraAddAt = now;
-    addHistoryFromResult(result, '카메라');
+    if (state.cameraOn && !state.cameraPaused) scheduleScan(250);
   }
 }
 
@@ -781,15 +976,36 @@ function renderTextList() {
   }).join('');
 }
 
+function isToday(d) {
+  const n = new Date();
+  return d.getFullYear() === n.getFullYear() && d.getMonth() === n.getMonth() && d.getDate() === n.getDate();
+}
+
+function filteredHistory() {
+  const q = state.histQuery.trim().toLowerCase();
+  return state.history.filter((e) => {
+    if (state.histFilter === 'today' && !isToday(e.at)) return false;
+    if (!q) return true;
+    const hay = `${e.plate || ''} ${e.text || ''} ${e.raw || ''} ${e.source || ''}`.toLowerCase();
+    return hay.includes(q);
+  });
+}
+
 function renderHistoryList() {
-  histCount.textContent = String(state.history.length);
+  const list = filteredHistory();
+  histCount.textContent = String(list.length);
   if (!state.history.length) {
     historyList.innerHTML = '<div class="list-empty">인식한 번호판이 여기에 기록됩니다.<br>복사·CSV 내보내기로 한 번에 옮길 수 있어요.</div>';
     return;
   }
-  historyList.innerHTML = state.history.map((e, i) => {
+  if (!list.length) {
+    historyList.innerHTML = '<div class="list-empty">조건에 맞는 기록이 없습니다.</div>';
+    return;
+  }
+  historyList.innerHTML = list.map((e, i) => {
     const primary = e.plate || e.text || '(빈 결과)';
-    const sub = `${hhmmss(e.at)} · ${esc(e.source)}${e.plate && !e.source.includes('샘플') ? ` · ${esc(e.formatLabel)}` : ''} · ${pct1(e.confidence)}`;
+    const conf = e.manual || e.confidence == null ? '' : ` · ${pct1(e.confidence)}`;
+    const sub = `${hhmmss(e.at)} · ${esc(e.source)}${e.plate && !e.source.includes('샘플') ? ` · ${esc(e.formatLabel)}` : ''}${conf}`;
     return `
       <div class="row ${e.plate ? 'is-plate' : ''}">
         <span class="row-idx">${i + 1}</span>
@@ -810,7 +1026,7 @@ function updateActionButtons() {
   if (state.listTab === 'texts') {
     listCopyable = state.mode === 'plate' ? plates.length > 0 : texts.length > 0;
   } else {
-    listCopyable = state.history.length > 0;
+    listCopyable = filteredHistory().length > 0;
   }
   copyListBtn.disabled = !listCopyable;
   csvBtn.disabled = state.history.length === 0;
@@ -845,6 +1061,77 @@ function addHistoryFromResult(result, sourceLabel) {
   renderHistoryList();
   updateActionButtons();
 }
+
+function addManualHistory(dec, rawInput) {
+  const entry = {
+    id: ++state.histSeq,
+    at: new Date(),
+    plate: dec.plate,
+    format: dec.format,
+    formatLabel: dec.formatLabel,
+    confidence: null,
+    text: '',
+    raw: rawInput,
+    corrected: !!dec.corrected,
+    source: '직접 입력',
+    detectMs: 0,
+    recMs: 0,
+    totalMs: 0,
+    manual: true,
+  };
+  state.history.unshift(entry);
+  if (state.history.length > 300) state.history.length = 300;
+  renderHistoryList();
+  updateActionButtons();
+}
+
+function showManualMsg(msg) {
+  manualMsg.textContent = msg;
+  manualMsg.hidden = !msg;
+}
+
+function openManual() {
+  if (!state.ready) return;
+  if (state.cameraOn && !state.cameraPaused) {
+    state.manualResume = true;
+    setCameraPaused(true);
+  }
+  manualInput.value = '';
+  showManualMsg('');
+  manualModal.hidden = false;
+  setTimeout(() => { try { manualInput.focus(); } catch { /* ignore */ } }, 30);
+}
+
+function closeManual() {
+  manualModal.hidden = true;
+  if (state.manualResume && state.cameraOn) {
+    setCameraPaused(false);
+  }
+  state.manualResume = false;
+}
+
+function submitManual() {
+  const raw = manualInput.value.trim();
+  if (!raw) {
+    showManualMsg('번호를 입력해 주세요. 예: 123가4567');
+    return;
+  }
+  const dec = decodePlateText(raw);
+  if (!dec) {
+    showManualMsg('한국 번호판 형식이 아닙니다. 예: 123가4567 · 45나6789 · 서울31가1234');
+    return;
+  }
+  addManualHistory({
+    plate: dec.plate,
+    format: dec.format,
+    formatLabel: FORMAT_LABELS[dec.format] || dec.format,
+    corrected: dec.corrected,
+  }, raw);
+  closeManual();
+  toast(`${dec.plate} 기록에 추가했습니다`);
+}
+
+const FORMAT_LABELS = { new: '신형 3자리', old: '구형 2자리', region: '지역명', special: '특수·영업' };
 
 function csvCell(v) {
   const s = String(v ?? '');
@@ -886,6 +1173,7 @@ modePlateBtn.addEventListener('click', () => setMode('plate'));
 modeAllBtn.addEventListener('click', () => setMode('all'));
 
 function setMode(mode) {
+  const prev = state.mode;
   state.mode = mode;
   const isPlate = mode === 'plate';
   modePlateBtn.classList.toggle('active', isPlate);
@@ -894,6 +1182,12 @@ function setMode(mode) {
   modeAllBtn.setAttribute('aria-selected', String(!isPlate));
   renderList();
   drawOverlay();
+  // General full-text mode disables the noise gate: re-run the last still image
+  // once so boxes the gate skipped appear in the list.
+  if (mode === 'all' && prev !== 'all' && state.ready && !state.cameraOn && !state.busy
+      && state.lastBlob && state.lastResult && (state.lastResult.timings?.gatedBoxes || 0) > 0) {
+    runStillRecognize(state.lastBlob, state.lastBlobLabel || state.lastSource, { addHistory: false });
+  }
 }
 
 tabTexts.addEventListener('click', () => setListTab('texts'));
@@ -908,6 +1202,7 @@ function setListTab(tab) {
   tabHistory.setAttribute('aria-selected', String(!isTexts));
   textList.hidden = !isTexts;
   historyList.hidden = isTexts;
+  histTools.hidden = isTexts;
   renderList();
 }
 
@@ -920,9 +1215,27 @@ copyListBtn.addEventListener('click', () => {
       ? (res.plates || []).map((p) => p.plate).join('\n')
       : (res.texts || []).map((t) => t.text).join('\n');
   } else {
-    text = state.history.map((e) => e.plate || e.text).filter(Boolean).join('\n');
+    text = filteredHistory().map((e) => e.plate || e.text).filter(Boolean).join('\n');
   }
   copyText(text, copyListBtn);
+});
+
+function setHistFilter(filter) {
+  state.histFilter = filter;
+  const isAll = filter === 'all';
+  histAllBtn.classList.toggle('active', isAll);
+  histTodayBtn.classList.toggle('active', !isAll);
+  histAllBtn.setAttribute('aria-pressed', String(isAll));
+  histTodayBtn.setAttribute('aria-pressed', String(!isAll));
+  renderHistoryList();
+  updateActionButtons();
+}
+histAllBtn.addEventListener('click', () => setHistFilter('all'));
+histTodayBtn.addEventListener('click', () => setHistFilter('today'));
+histSearch.addEventListener('input', () => {
+  state.histQuery = histSearch.value;
+  renderHistoryList();
+  updateActionButtons();
 });
 
 csvBtn.addEventListener('click', exportCSV);
@@ -943,6 +1256,38 @@ document.addEventListener('click', (ev) => {
 });
 
 cameraBtn.addEventListener('click', toggleCamera);
+
+// viewfinder: tap to pause/resume the live scan (buttons inside are excluded)
+stage.addEventListener('click', (ev) => {
+  if (!state.cameraOn) return;
+  if (ev.target.closest && ev.target.closest('button')) return;
+  setCameraPaused(!state.cameraPaused);
+});
+stage.addEventListener('keydown', (ev) => {
+  if (!state.cameraOn) return;
+  if (ev.key === 'Enter' || ev.key === ' ') {
+    ev.preventDefault();
+    setCameraPaused(!state.cameraPaused);
+  }
+});
+zoomOutBtn.addEventListener('click', () => applyZoom(-1));
+zoomInBtn.addEventListener('click', () => applyZoom(1));
+torchBtn.addEventListener('click', toggleTorch);
+
+// manual plate entry (no camera needed; also available from the scan bar)
+manualBtn.addEventListener('click', openManual);
+scanManualBtn.addEventListener('click', (ev) => { ev.stopPropagation(); openManual(); });
+manualAdd.addEventListener('click', submitManual);
+manualCancel.addEventListener('click', closeManual);
+manualClose.addEventListener('click', closeManual);
+manualModal.addEventListener('click', (ev) => { if (ev.target === manualModal) closeManual(); });
+manualInput.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Enter') { ev.preventDefault(); submitManual(); }
+  else if (ev.key === 'Escape') closeManual();
+});
+document.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Escape' && !manualModal.hidden) closeManual();
+});
 
 uploadBtn.addEventListener('click', () => fileInput.click());
 fileInput.addEventListener('change', async () => {
@@ -1045,6 +1390,7 @@ window.addEventListener('beforeunload', () => {
 
 /* ─────────────────────────────── init ──────────────────────────────── */
 
+state.voter = createScanVoter();
 renderResultCard();
 renderTextList();
 renderHistoryList();
@@ -1053,4 +1399,4 @@ resizeOverlay();
 boot();
 
 // small hook for debugging / automated verification (no secrets)
-window.__plateOCR = { state, version: '1.0.0' };
+window.__plateOCR = { state, version: MODEL_VERSION, debug: { setupCameraControls, applyZoom, toggleTorch } };

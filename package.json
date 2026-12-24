@@ -1,12 +1,13 @@
 {
   "name": "plate-ocr",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Browser-only Korean license plate OCR module using PP-OCRv5 ONNX models and ONNX Runtime Web",
   "type": "module",
   "main": "plate-ocr.js",
   "exports": {
     ".": "./plate-ocr.js",
-    "./worker": "./plate-ocr.worker.js"
+    "./worker": "./plate-ocr.worker.js",
+    "./scan-vote": "./scan-vote.js"
   },
   "scripts": {
     "test": "node test/plate-match.test.mjs"

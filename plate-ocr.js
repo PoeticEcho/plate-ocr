@@ -24,9 +24,13 @@
  *   executionProviders : ORT 실행 프로바이더 (기본 ['wasm'])
  *   numThreads    : WASM 스레드 수 (기본 0=자동: crossOriginIsolated일 때만 멀티스레드)
  *   maxSide       : 입력 이미지 최대 변 길이(px), 기본 1600
+ *   noiseGate     : rec 전 잡음 박스 게이트 사용 (기본 true, fullText 호출에서는 미적용)
+ *   retryOnFail   : 1차 실패·저신뢰 시 제한 재시도 (기본 true, 최대 3회: 대비·±4°)
+ *   maxRetries    : 재시도 최대 횟수 (0~3, 기본 3)
+ *   retryBelowConfidence : 이 신뢰도 미만이면 재시도 (기본 0.8)
  */
 
-export const MODEL_VERSION = '1.0.0';
+export const MODEL_VERSION = '1.1.0';
 
 export const HF_MODEL_BASE = 'https://huggingface.co/Rheechan/paddleocr-v5-korean-onnx/resolve/main/';
 
@@ -87,6 +91,36 @@ const FORMAT_LABEL = {
   region: '지역명',
   special: '특수·영업',
 };
+
+/** Defaults for the pre-recognition noise gate. */
+export const NOISE_GATE_DEFAULTS = Object.freeze({
+  minAspect: 1.3,        // 번호판(또는 번호판 조각)은 가로/세로 비가 이보다 큼. 정사각형 낱글자 잡음 제거
+  maxAspect: 9,          // 테두리·구분선처럼 지나치게 긴 가는 선 제거
+  minHeightRatio: 0.0125, // 짧은 변이 이미지 높이의 1.25% 미만이면 너무 작은 잡음
+  minSidePx: 10,
+});
+
+/**
+ * Decide whether a detected text box is worth running through rec at all.
+ * Boxes come from postprocessDet where `w` is the long (PCA) side and `h` the short side.
+ * Intended for plate / plate-fragment candidates; callers turn the gate off for
+ * general full-text OCR (`fullText: true`), where every box matters.
+ *
+ * @returns {{keep:boolean, reason:string|null}}
+ */
+export function classifyPlateBox(box, imageW, imageH, opts = {}) {
+  const cfg = { ...NOISE_GATE_DEFAULTS, ...opts };
+  const w = Number(box && box.w) || 0;
+  const h = Number(box && box.h) || 0;
+  if (w <= 0 || h <= 0) return { keep: false, reason: 'empty' };
+  const aspect = w / h;
+  if (aspect < cfg.minAspect) return { keep: false, reason: 'square' };
+  if (aspect > cfg.maxAspect) return { keep: false, reason: 'thin-line' };
+  const minSide = Math.min(w, h);
+  const need = Math.max(cfg.minSidePx, cfg.minHeightRatio * (imageH || 0));
+  if (minSide < need) return { keep: false, reason: 'tiny' };
+  return { keep: true, reason: null };
+}
 
 /* ------------------------------------------------------------------ */
 /* Plate text normalization & matching                                 */
@@ -207,6 +241,32 @@ function charWeightedConfidence(texts) {
 }
 
 /**
+ * Whether `lower` sits directly below `upper` like the two rows of a stacked
+ * plate (e.g. `45나` above `6789`): strong x-overlap, small vertical gap and
+ * comparable box widths/heights. Uses axis-aligned bboxes from texts[].bbox.
+ */
+export function isStackedPair(upper, lower) {
+  const a = upper && upper.bbox;
+  const b = lower && lower.bbox;
+  if (!a || !b || !a.w || !a.h || !b.w || !b.h) return false;
+  if (!upper.text || !lower.text) return false;
+  const aCy = a.y + a.h / 2;
+  const bCy = b.y + b.h / 2;
+  if (bCy <= aCy) return false;
+  const hMax = Math.max(a.h, b.h);
+  const hMin = Math.min(a.h, b.h);
+  if (hMin / hMax < 0.5) return false;
+  const gap = b.y - (a.y + a.h);
+  if (gap > hMax * 1.2 || gap < -hMax * 0.5) return false;
+  const overlap = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+  if (overlap <= 0 || overlap / Math.min(a.w, b.w) < 0.6) return false;
+  const wMin = Math.min(a.w, b.w);
+  const wMax = Math.max(a.w, b.w);
+  if (wMin / wMax < 0.45) return false;
+  return true;
+}
+
+/**
  * Find Korean plate candidates among recognized text boxes.
  * Tries every box, every same-line joined group, and the full reading-order join.
  *
@@ -266,6 +326,18 @@ export function findPlates(texts) {
     const group = indices.map((i) => texts[i]);
     add(group.map((t) => t.text).join(''), charWeightedConfidence(group),
       Math.min(...group.map((t) => t.detScore || 0)), indices.slice(), true);
+  }
+
+  // 2b) stacked pairs — two-row plates (upper row + lower row, e.g. `45나` / `6789`)
+  for (let i = 0; i < texts.length; i++) {
+    for (let j = 0; j < texts.length; j++) {
+      if (i === j) continue;
+      if (!isStackedPair(texts[i], texts[j])) continue;
+      const upper = texts[i];
+      const lower = texts[j];
+      add(upper.text + lower.text, charWeightedConfidence([upper, lower]),
+        Math.min(upper.detScore || 0, lower.detScore || 0), [i, j], true);
+    }
   }
 
   // 3) full reading-order join (fallback when a line was split unusually)
@@ -799,6 +871,110 @@ async function fetchTextCached(url, cache) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Retry variants (used only when the first pass fails / is uncertain) */
+/* ------------------------------------------------------------------ */
+
+function roundBBox(b) {
+  return { x: Math.round(b.x), y: Math.round(b.y), w: Math.round(b.w), h: Math.round(b.h) };
+}
+
+/** Linear contrast stretch between luminance percentiles (2%–98%). */
+function contrastStretch(data, width, height, lowPct = 0.02, highPct = 0.98) {
+  const hist = new Uint32Array(256);
+  let total = 0;
+  const pixels = width * height;
+  const stepPx = Math.max(1, Math.floor(pixels / 65536));
+  for (let p = 0; p < pixels; p += stepPx) {
+    const i = p * 4;
+    const lum = (data[i] * 77 + data[i + 1] * 150 + data[i + 2] * 29) >> 8;
+    hist[lum]++;
+    total++;
+  }
+  if (!total) return data;
+  let acc = 0;
+  let lo = 0;
+  for (let v = 0; v < 256; v++) { acc += hist[v]; if (acc >= total * lowPct) { lo = v; break; } }
+  acc = 0;
+  let hi = 255;
+  for (let v = 0; v < 256; v++) { acc += hist[v]; if (acc >= total * highPct) { hi = v; break; } }
+  if (hi - lo < 24) return data; // already flat — stretching would only amplify noise
+  const lut = new Uint8Array(256);
+  const gain = 255 / (hi - lo);
+  for (let v = 0; v < 256; v++) {
+    lut[v] = v <= lo ? 0 : v >= hi ? 255 : Math.round((v - lo) * gain);
+  }
+  const out = new Uint8ClampedArray(data.length);
+  for (let i = 0; i < data.length; i += 4) {
+    out[i] = lut[data[i]];
+    out[i + 1] = lut[data[i + 1]];
+    out[i + 2] = lut[data[i + 2]];
+    out[i + 3] = data[i + 3];
+  }
+  return out;
+}
+
+/** Rotate the RGBA frame around its center (bilinear, white fill outside). */
+function rotateImage(data, width, height, deg, background = 255) {
+  const rad = (deg * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const cx = (width - 1) / 2;
+  const cy = (height - 1) / 2;
+  const w4 = width * 4;
+  const out = new Uint8ClampedArray(data.length);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const dx = x - cx;
+      const dy = y - cy;
+      const sx = cos * dx + sin * dy + cx;
+      const sy = -sin * dx + cos * dy + cy;
+      const o = (y * width + x) * 4;
+      if (sx < 0 || sx > width - 1 || sy < 0 || sy > height - 1) {
+        out[o] = background; out[o + 1] = background; out[o + 2] = background; out[o + 3] = 255;
+        continue;
+      }
+      const x0 = Math.floor(sx);
+      const y0 = Math.floor(sy);
+      const x1 = x0 + 1 < width ? x0 + 1 : width - 1;
+      const y1 = y0 + 1 < height ? y0 + 1 : height - 1;
+      const fx = sx - x0;
+      const fy = sy - y0;
+      for (let c = 0; c < 3; c++) {
+        const p00 = data[y0 * w4 + x0 * 4 + c];
+        const p10 = data[y0 * w4 + x1 * 4 + c];
+        const p01 = data[y1 * w4 + x0 * 4 + c];
+        const p11 = data[y1 * w4 + x1 * 4 + c];
+        const top = p00 + (p10 - p00) * fx;
+        const bot = p01 + (p11 - p01) * fx;
+        out[o + c] = top + (bot - top) * fy;
+      }
+      out[o + 3] = 255;
+    }
+  }
+  return out;
+}
+
+function makeRetryVariant(image, variant) {
+  const { data, width, height } = image;
+  if (variant === 'contrast') return { data: contrastStretch(data, width, height), width, height };
+  if (variant === 'rotate+4') return { data: rotateImage(data, width, height, 4), width, height };
+  if (variant === 'rotate-4') return { data: rotateImage(data, width, height, -4), width, height };
+  return image;
+}
+
+function passQuality(p) {
+  const top = p.plates[0];
+  if (top) return 10 + top.score;
+  let c = 0;
+  for (const t of p.texts) c = Math.max(c, t.confidence || 0);
+  return p.texts.length ? 1 + c : 0;
+}
+
+function comparePasses(a, b) {
+  return passQuality(a) - passQuality(b);
+}
+
+/* ------------------------------------------------------------------ */
 /* Engine (runs in Window or Web Worker)                               */
 /* ------------------------------------------------------------------ */
 
@@ -822,6 +998,10 @@ export class PlateOCREngine {
       unclipRatio: 1.5,
       minBoxSize: 3,
       recMaxWidth: 1280,
+      noiseGate: true,
+      retryOnFail: true,
+      maxRetries: 3,
+      retryBelowConfidence: 0.8,
       ...defined,
     };
     this.ort = null;
@@ -983,7 +1163,8 @@ export class PlateOCREngine {
   /**
    * Run detection + recognition on an RGBA image.
    * @param {{data: Uint8ClampedArray|Uint8Array, width: number, height: number}} image
-   * @param {{detLimit?: number, maxBoxes?: number}} [opts]
+   * @param {{detLimit?: number, maxBoxes?: number, fullText?: boolean, noiseGate?: boolean,
+   *          retryOnFail?: boolean, maxRetries?: number, retryBelowConfidence?: number}} [opts]
    */
   async recognize(image, opts = {}) {
     if (!this.detSession || !this.recSession || !this.chars) {
@@ -995,9 +1176,78 @@ export class PlateOCREngine {
     if (!data || !width || !height || data.length < width * height * 4) {
       throw new PlateOCRError('INVALID_IMAGE', '이미지 데이터(RGBA)가 올바르지 않습니다.');
     }
-    const ort = this.ort;
     const P = this.options;
     const t0 = performance.now();
+    // General full-text OCR (전체 텍스트 모드) must not lose any detected box.
+    const fullText = opts.fullText === true;
+    const useGate = !fullText && opts.noiseGate !== false && P.noiseGate !== false;
+    const retryOpt = opts.retryOnFail !== undefined ? !!opts.retryOnFail : !!P.retryOnFail;
+    const maxRetries = retryOpt
+      ? Math.max(0, Math.min(3, opts.maxRetries ?? P.maxRetries ?? 3))
+      : 0;
+    const retryBelow = opts.retryBelowConfidence ?? P.retryBelowConfidence ?? 0.8;
+    // Attempt 0 is the untouched frame (warm success path stays a single pass).
+    const variants = [null, 'contrast', 'rotate+4', 'rotate-4'];
+
+    let best = null;
+    let attempts = 0;
+    let retries = 0;
+    const passTimings = [];
+    const allPerBox = [];
+    for (let i = 0; i <= maxRetries; i++) {
+      const variant = variants[i] || null;
+      const img = i === 0 ? { data, width, height } : makeRetryVariant({ data, width, height }, variant);
+      const pass = await this._runPass(img, opts, { useGate, attempt: i, variant });
+      attempts++;
+      if (i > 0) retries++;
+      passTimings.push(pass.timing);
+      for (const pb of pass.perBox) allPerBox.push(pb);
+      if (!best || comparePasses(pass, best) > 0) best = pass;
+      const top = best.plates[0];
+      if (top && top.confidence >= retryBelow && !top.corrected) break;
+    }
+
+    const totalMs = performance.now() - t0;
+    const sumT = (key) => passTimings.reduce((s, t) => s + (t[key] || 0), 0);
+    const recPre = sumT('recPreprocessMs');
+    const recRun = sumT('recRecognizeMs');
+    const pre = sumT('preprocessMs');
+    const det = sumT('detectMs');
+    const timings = {
+      preprocessMs: +pre.toFixed(1),
+      detectMs: +det.toFixed(1),
+      recPreprocessMs: +recPre.toFixed(1),
+      recRecognizeMs: +recRun.toFixed(1),
+      recMs: +(recPre + recRun).toFixed(1),
+      postprocessMs: +Math.max(0, totalMs - pre - det - recPre - recRun).toFixed(1),
+      totalMs: +totalMs.toFixed(1),
+      attempts,
+      retries,
+      gatedBoxes: best.gated.length,
+      perBox: allPerBox,
+    };
+
+    return {
+      width,
+      height,
+      detSize: best.detSize,
+      texts: best.texts,
+      plates: best.plates,
+      gated: best.gated,
+      retried: retries > 0,
+      bestText: best.plates.length ? best.plates[0].plate : (best.texts.length ? best.texts[0].text : ''),
+      timings,
+    };
+  }
+
+  /** One detection + recognition pass over a single image frame. */
+  async _runPass(image, opts, { useGate = true, attempt = 0, variant = null } = {}) {
+    const ort = this.ort;
+    const P = this.options;
+    const data = image.data;
+    const width = image.width | 0;
+    const height = image.height | 0;
+    const pt0 = performance.now();
 
     // ---- 1. detection preprocessing ----
     const detLimit = opts.detLimit || P.detLimit;
@@ -1023,14 +1273,27 @@ export class PlateOCREngine {
     const maxBoxes = opts.maxBoxes || 64;
     if (boxes.length > maxBoxes) boxes = boxes.slice(0, maxBoxes);
 
+    // ---- 2b. noise gate before rec (off in full-text mode) ----
+    const gated = [];
+    let recBoxes = boxes;
+    if (useGate) {
+      recBoxes = [];
+      for (const b of boxes) {
+        const gate = classifyPlateBox(b, width, height);
+        if (gate.keep) { recBoxes.push(b); continue; }
+        gated.push({ reason: gate.reason, detScore: +b.detScore.toFixed(3), bbox: roundBBox(bboxOfQuad(b.box)) });
+      }
+    }
+
     // ---- 3. recognition per box ----
     const texts = [];
     const perBox = [];
     let recPreMs = 0;
     let recRunMs = 0;
     const C = this.chars.length;
-    for (let i = 0; i < boxes.length; i++) {
-      const b = boxes[i];
+    const budget = opts.timeBudgetMs || 20000;
+    for (let i = 0; i < recBoxes.length; i++) {
+      const b = recBoxes[i];
       const rt0 = performance.now();
       const rec = makeRecTensor(data, width, height, b.box, P.recMaxWidth);
       if (!rec) continue;
@@ -1044,7 +1307,14 @@ export class PlateOCREngine {
       const rt2 = performance.now();
       recPreMs += rt1 - rt0;
       recRunMs += rt2 - rt1;
-      perBox.push({ preprocessMs: rt1 - rt0, recMs: rt2 - rt1, width: rec.width, height: rec.height });
+      perBox.push({
+        attempt, variant,
+        preprocessMs: +(rt1 - rt0).toFixed(1),
+        recMs: +(rt2 - rt1).toFixed(1),
+        width: rec.width, height: rec.height,
+        detScore: +b.detScore.toFixed(3),
+        bbox: roundBBox(bboxOfQuad(b.box)),
+      });
       if (!dec.text || !dec.text.trim()) continue; // skip empty (border lines etc.)
       if (!/[\p{L}\p{N}]/u.test(dec.text)) continue; // skip punctuation-only noise
       texts.push({
@@ -1055,30 +1325,25 @@ export class PlateOCREngine {
         bbox: bboxOfQuad(b.box),
         line: b.line != null ? b.line : 0,
       });
-      if (texts.length && rt2 - t0 > (opts.timeBudgetMs || 20000)) break;
+      if (texts.length && rt2 - pt0 > budget) break;
     }
 
     const plates = findPlates(texts);
     const t3 = performance.now();
-    const timings = {
-      preprocessMs: +(t1 - t0).toFixed(1),
-      detectMs: +(t2 - t1).toFixed(1),
-      recPreprocessMs: +recPreMs.toFixed(1),
-      recRecognizeMs: +recRunMs.toFixed(1),
-      recMs: +(recPreMs + recRunMs).toFixed(1),
-      postprocessMs: +(t3 - t2 - (recPreMs + recRunMs)).toFixed(1),
-      totalMs: +(t3 - t0).toFixed(1),
-      perBox,
-    };
-
     return {
-      width,
-      height,
       detSize: { width: nw, height: nh },
       texts,
       plates,
-      bestText: plates.length ? plates[0].plate : (texts.length ? texts[0].text : ''),
-      timings,
+      perBox,
+      gated,
+      variant,
+      timing: {
+        preprocessMs: t1 - pt0,
+        detectMs: t2 - t1,
+        recPreprocessMs: recPreMs,
+        recRecognizeMs: recRunMs,
+        postprocessMs: t3 - t2 - (recPreMs + recRunMs),
+      },
     };
   }
 
@@ -1309,7 +1574,8 @@ export function createPlateOCR(options = {}) {
       initId = nextId++;
       const initOptions = {};
       for (const k of ['models', 'modelBaseUrl', 'ortModuleUrl', 'wasmPaths', 'executionProviders',
-        'useCache', 'numThreads', 'detLimit', 'detThresh', 'boxThresh', 'unclipRatio', 'minBoxSize', 'recMaxWidth']) {
+        'useCache', 'numThreads', 'detLimit', 'detThresh', 'boxThresh', 'unclipRatio', 'minBoxSize', 'recMaxWidth',
+        'noiseGate', 'retryOnFail', 'maxRetries', 'retryBelowConfidence']) {
         if (opts[k] !== undefined && opts[k] !== null) initOptions[k] = opts[k];
       }
       worker.postMessage({ type: 'init', id: initId, options: initOptions });
@@ -1341,6 +1607,11 @@ export function createPlateOCR(options = {}) {
             detThresh: recOpts.detThresh,
             boxThresh: recOpts.boxThresh,
             maxBoxes: recOpts.maxBoxes,
+            fullText: recOpts.fullText,
+            noiseGate: recOpts.noiseGate,
+            retryOnFail: recOpts.retryOnFail,
+            maxRetries: recOpts.maxRetries,
+            retryBelowConfidence: recOpts.retryBelowConfidence,
           },
         }, [copy.buffer]);
       });
