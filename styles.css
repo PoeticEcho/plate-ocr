@@ -295,7 +295,8 @@ svg { flex: none; }
   transition: background .12s, border-color .12s, color .12s;
 }
 .chip:hover:not(:disabled) { background: var(--primary-soft); border-color: #bfdbfe; color: var(--primary-dark); }
-.chip.active { background: var(--primary); border-color: var(--primary); color: #fff; }
+.chip.active,
+.chip.active:hover:not(:disabled) { background: var(--primary); border-color: var(--primary); color: #fff; }
 .chip:disabled { opacity: .45; cursor: not-allowed; }
 
 /* ── side panel ──────────────────────────────────────── */
