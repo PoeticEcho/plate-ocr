@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>plate-ocr — 브라우저 번호판 인식</title>
+  <meta name="description" content="서버 없이 브라우저 안에서 한국 번호판을 인식하는 PP-OCRv5 ONNX 모듈 데모. 카메라·사진 모두 기기 안에서만 처리됩니다.">
+  <meta name="theme-color" content="#f5f7fb">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect x='4' y='15' width='56' height='34' rx='7' fill='%232563eb'/%3E%3Ctext x='32' y='40' font-size='22' text-anchor='middle' fill='white' font-family='sans-serif' font-weight='700'%3E가%3C/text%3E%3C/svg%3E">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">
+          <svg viewBox="0 0 64 48" width="40" height="30"><rect x="2" y="6" width="60" height="36" rx="8" fill="#2563eb"/><rect x="7" y="11" width="50" height="26" rx="4" fill="none" stroke="#bfdbfe" stroke-width="2"/><text x="32" y="30" font-size="17" text-anchor="middle" fill="#fff" font-family="Pretendard, 'Noto Sans KR', sans-serif" font-weight="800">가</text></svg>
+        </div>
+        <div class="brand-text">
+          <h1>plate-ocr</h1>
+          <p>한국 번호판 인식 · 브라우저 내 실행</p>
+        </div>
+      </div>
+      <div class="topbar-right">
+        <div class="segmented" role="tablist" aria-label="결과 표시 모드">
+          <button id="modePlate" class="seg active" role="tab" aria-selected="true">번호판</button>
+          <button id="modeAll" class="seg" role="tab" aria-selected="false">전체 텍스트</button>
+        </div>
+        <div id="statusBadge" class="badge badge-loading" role="status" aria-live="polite">
+          <span class="dot"></span><span id="statusText">모델 준비 중</span>
+        </div>
+      </div>
+    </header>
+
+    <main class="layout">
+      <!-- ────────── 무대(프리뷰) ────────── -->
+      <section class="stage-card card" aria-label="이미지 프리뷰">
+        <div id="stage" class="stage" tabindex="0">
+          <img id="photo" class="media" alt="인식할 이미지" hidden>
+          <video id="video" class="media" playsinline muted hidden></video>
+          <canvas id="overlay" class="overlay" aria-hidden="true"></canvas>
+
+          <div id="placeholder" class="placeholder">
+            <div class="ph-icon" aria-hidden="true">
+              <svg viewBox="0 0 48 48" width="44" height="44" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M8 32V14a3 3 0 0 1 3-3h26a3 3 0 0 1 3 3v18a3 3 0 0 1-3 3H11a3 3 0 0 1-3-3Z"/>
+                <circle cx="17" cy="23" r="3.2"/><path d="M25 19h10M25 27h10"/>
+              </svg>
+            </div>
+            <p class="ph-title">사진을 끌어다 놓거나 카메라를 켜세요</p>
+            <p class="ph-sub">모든 추론은 기기 안에서만 실행됩니다 · 서버 전송 없음</p>
+          </div>
+
+          <div id="loadingOverlay" class="loading-overlay">
+            <div class="loading-card">
+              <div class="spinner" aria-hidden="true"></div>
+              <div class="loading-title" id="loadingTitle">모델 준비 중…</div>
+              <div class="progress"><div id="progressFill" class="progress-fill"></div></div>
+              <div class="loading-row">
+                <span id="loadingFile">det.onnx</span>
+                <span id="loadingPct">0%</span>
+              </div>
+              <div class="loading-hint" id="loadingHint">최초 1회 모델(약 18MB)을 내려받아 기기에 캐시합니다</div>
+              <button id="retryBtn" class="btn btn-primary" hidden>다시 시도</button>
+            </div>
+          </div>
+
+          <div id="busyChip" class="busy-chip" hidden><span class="mini-spinner"></span>인식 중…</div>
+        </div>
+
+        <div class="controls">
+          <div class="controls-main">
+            <button id="cameraBtn" class="btn btn-primary" disabled>
+              <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8h3l1.5-2h7L17 8h3v11H4z"/><circle cx="12" cy="13" r="3.2"/></svg>
+              <span id="cameraBtnText">카메라 시작</span>
+            </button>
+            <button id="uploadBtn" class="btn" disabled>
+              <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2.5"/><circle cx="8.5" cy="10" r="1.6"/><path d="m4 17 5-5 4 4 3-3 4 4"/></svg>
+              사진 선택
+            </button>
+            <button id="pasteBtn" class="btn" disabled>
+              <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="4" width="12" height="17" rx="2.5"/><path d="M9 4.5h6v2.5H9z"/></svg>
+              붙여넣기
+            </button>
+            <input id="fileInput" type="file" accept="image/*" hidden>
+          </div>
+          <div class="samples" aria-label="샘플 번호판 이미지">
+            <span class="samples-label">샘플</span>
+            <button class="chip" data-sample="samples/sample-1-new.png" data-label="신형" disabled>신형 · 123가4567</button>
+            <button class="chip" data-sample="samples/sample-2-old.png" data-label="구형" disabled>구형 · 45나6789</button>
+            <button class="chip" data-sample="samples/sample-3-region.png" data-label="지역" disabled>지역 · 서울31가1234</button>
+            <button class="chip" data-sample="samples/sample-4-tilt.png" data-label="기울기" disabled>기울기 · 678다9012</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- ────────── 결과 패널 ────────── -->
+      <aside class="side">
+        <section class="result-card card" aria-label="인식 결과">
+          <div class="card-head">
+            <h2>인식 결과</h2>
+            <span id="sourceTag" class="muted small"></span>
+          </div>
+          <div id="resultBody" class="result-body is-empty">
+            <div class="empty-msg">
+              <p class="empty-title">아직 인식한 이미지가 없습니다</p>
+              <p class="empty-sub">샘플 버튼을 누르거나 사진·카메라로 번호판을 비춰 보세요.</p>
+            </div>
+          </div>
+        </section>
+
+        <section class="list-card card">
+          <div class="list-tabs" role="tablist" aria-label="결과 목록">
+            <button id="tabTexts" class="list-tab active" role="tab" aria-selected="true">감지 텍스트 <span id="textCount" class="count">0</span></button>
+            <button id="tabHistory" class="list-tab" role="tab" aria-selected="false">히스토리 <span id="histCount" class="count">0</span></button>
+            <div class="list-actions">
+              <button id="copyListBtn" class="link-btn" disabled title="현재 목록 텍스트 복사">복사</button>
+              <button id="csvBtn" class="link-btn" disabled title="히스토리 CSV 내보내기">CSV</button>
+              <button id="clearHistBtn" class="link-btn danger" disabled title="히스토리 지우기">지우기</button>
+            </div>
+          </div>
+          <div id="textList" class="list-area scroll-area" aria-live="polite"></div>
+          <div id="historyList" class="list-area scroll-area" hidden></div>
+        </section>
+      </aside>
+    </main>
+
+    <footer class="foot">
+      <span class="foot-long">PP-OCRv5 Korean ONNX (Apache-2.0)</span><span class="sep foot-long">·</span>
+      <span class="foot-long">ONNX Runtime Web (MIT)</span><span class="sep foot-long">·</span>
+      <span class="foot-short">PP-OCRv5 ONNX (Apache-2.0) ·</span>
+      <a href="https://github.com/PoeticEcho/plate-ocr" target="_blank" rel="noopener">GitHub 저장소</a>
+    </footer>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <div id="dropHint" class="drop-hint" aria-hidden="true">여기에 사진을 놓으면 바로 인식합니다</div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
