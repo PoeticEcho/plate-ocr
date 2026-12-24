@@ -62,6 +62,15 @@ const histTools = $('histTools');
 const histAllBtn = $('histAllBtn');
 const histTodayBtn = $('histTodayBtn');
 const histSearch = $('histSearch');
+// mobile app shell (<=767px): compact result bar + bottom tabs (스캔 / 기록 / 샘플)
+const appEl = document.querySelector('.app');
+const mResult = $('mResult');
+const mPlate = $('mPlate');
+const mConf = $('mConf');
+const mMeta = $('mMeta');
+const mCopyBtn = $('mCopyBtn');
+const mHistCount = $('mHistCount');
+const mTabs = Array.from(document.querySelectorAll('.mtab'));
 
 const state = {
   ocr: null,
@@ -99,6 +108,10 @@ const state = {
   toastTimer: null,
   dragDepth: 0,
   runToken: 0,
+  mtab: 'scan',        // 'scan' | 'history' | 'samples' (mobile bottom tab)
+  mtabResume: false,   // camera was paused by switching away from the scan tab
+  lastResultAt: 0,
+  lastError: '',
 };
 
 /* ────────────────────────────── helpers ────────────────────────────── */
@@ -334,6 +347,8 @@ async function runStillRecognize(blob, label, { addHistory = true } = {}) {
     const result = await state.ocr.recognize(blob, { fullText: state.mode === 'all' });
     if (token !== state.runToken) return;
     state.lastResult = result;
+    state.lastResultAt = Date.now();
+    state.lastError = '';
     state.lastSource = label;
     state.lastBlob = blob;
     state.lastBlobLabel = label;
@@ -409,6 +424,9 @@ async function startCamera() {
     state.cameraOn = true;
     state.cameraPaused = false;
     state.lastResult = null;
+    state.lastResultAt = 0;
+    state.lastError = '';
+    state.mtabResume = false;
     state.lastSource = '카메라';
     sourceTag.textContent = '카메라';
     cameraBtn.classList.add('btn-recording');
@@ -432,6 +450,7 @@ function stopCamera(keepFrame = true) {
   const wasOn = state.cameraOn;
   state.cameraOn = false;
   state.cameraPaused = false;
+  state.mtabResume = false;
   clearTimeout(state.scanTimer);
   state.scanTimer = null;
   if (state.cameraTrack) {
@@ -652,6 +671,8 @@ async function scanTick() {
     });
     if (!state.cameraOn || state.cameraPaused) return;
     state.lastResult = result;
+    state.lastResultAt = Date.now();
+    state.lastError = '';
     state.lastSource = '카메라';
     sourceTag.textContent = '카메라';
     renderResultCard();
@@ -762,7 +783,10 @@ function drawOverlay() {
 
   const cw = stage.clientWidth;
   const ch = stage.clientHeight;
-  const scale = Math.min(cw / res.width, ch / res.height);
+  // Mobile portrait live camera fills the tall viewfinder with object-fit: cover,
+  // so boxes must map with the cover scale there (still photos stay letterboxed/contain).
+  const fitCover = state.cameraOn && window.matchMedia('(max-width: 767px)').matches;
+  const scale = fitCover ? Math.max(cw / res.width, ch / res.height) : Math.min(cw / res.width, ch / res.height);
   const dw = res.width * scale;
   const dh = res.height * scale;
   const ox = (cw - dw) / 2;
@@ -850,6 +874,7 @@ function renderResultCard() {
       <p class="empty-title">아직 인식한 이미지가 없습니다</p>
       <p class="empty-sub">샘플 버튼을 누르거나 사진·카메라로 번호판을 비춰 보세요.</p>
     </div>`;
+    renderMobileResult();
     return;
   }
   resultBody.classList.remove('is-empty');
@@ -876,6 +901,7 @@ function renderResultCard() {
       ${top.corrected ? `<p class="note-line">오인식 문자를 보정했습니다 (원문: “${esc(top.raw.trim())}”)</p>` : ''}
       ${others.length ? `<p class="alt-line">다른 후보: ${others.map((p) => `<b>${esc(p.plate)}</b> ${Math.round(p.confidence * 100)}%`).join(' · ')}</p>` : ''}
     `;
+    renderMobileResult();
     return;
   }
 
@@ -897,6 +923,7 @@ function renderResultCard() {
       ${timingChips(res)}
       <p class="note-line">한국 번호판 형식(예: 123가4567, 45나6789, 서울31가1234)과 일치하는 텍스트가 없습니다.</p>
     `;
+    renderMobileResult();
     return;
   }
 
@@ -905,15 +932,103 @@ function renderResultCard() {
     <p class="noplate-sub">번호판이 화면에 크게 보이도록 다시 촬영하거나, 사진을 바꿔 시도해 보세요.</p>
     ${timingChips(res)}
   `;
+  renderMobileResult();
 }
 
 function renderErrorCard(msg) {
-  if (state.lastResult) return;
-  resultBody.classList.remove('is-empty');
-  resultBody.innerHTML = `
-    <p class="noplate-title">인식하지 못했습니다</p>
-    <p class="noplate-sub">${esc(msg)}</p>
-  `;
+  state.lastError = msg || '인식하지 못했습니다';
+  if (!state.lastResult) {
+    resultBody.classList.remove('is-empty');
+    resultBody.innerHTML = `
+      <p class="noplate-title">인식하지 못했습니다</p>
+      <p class="noplate-sub">${esc(msg)}</p>
+    `;
+  }
+  renderMobileResult();
+}
+
+/* ─────────────────────── mobile compact result bar ─────────────────── */
+
+function renderMobileResult() {
+  if (!mResult) return;
+  const res = state.lastResult;
+  const top = res && res.plates && res.plates[0];
+  const best = res ? pickBestText(res.texts) : null;
+  const lastHist = state.history[0] || null;
+  const histNewer = !!(lastHist && (!state.lastResultAt || lastHist.at.getTime() > state.lastResultAt));
+  const count = state.history.length;
+  mResult.classList.remove('is-empty', 'is-confirmed', 'is-text');
+  let plateText = '';
+  let confText = '';
+  let prefix = '';
+
+  if (histNewer && lastHist.plate) {
+    plateText = lastHist.plate;
+    confText = (lastHist.manual || lastHist.confidence == null) ? '' : pct1(lastHist.confidence);
+    prefix = `${lastHist.source || '기록'} · ${hhmmss(lastHist.at)}`;
+    mResult.classList.add('is-confirmed');
+  } else if (top) {
+    plateText = top.plate;
+    confText = pct1(top.confidence);
+    prefix = `${state.lastSource || '결과'}${state.lastResultAt ? ` · ${hhmmss(new Date(state.lastResultAt))}` : ''}`;
+    if (state.lastSource === '카메라') mResult.classList.add('is-confirmed');
+  } else if (best) {
+    plateText = best.text;
+    confText = pct1(best.confidence);
+    prefix = `${state.lastSource || '결과'} · 번호판 미검출`;
+    mResult.classList.add('is-text');
+  } else if (res) {
+    plateText = '번호판 미검출';
+    prefix = `${state.lastSource || '결과'}${state.lastResultAt ? ` · ${hhmmss(new Date(state.lastResultAt))}` : ''}`;
+    mResult.classList.add('is-empty');
+  }
+
+  if (plateText) {
+    mPlate.textContent = plateText;
+    mPlate.classList.remove('is-muted');
+    mConf.textContent = confText;
+    mConf.hidden = !confText;
+    mCopyBtn.dataset.copy = plateText;
+    mCopyBtn.hidden = false;
+    mCopyBtn.disabled = false;
+    mMeta.textContent = `${prefix}${prefix ? ' · ' : ''}기록 ${count}건`;
+    return;
+  }
+
+  mConf.hidden = true;
+  mCopyBtn.hidden = true;
+  mCopyBtn.disabled = true;
+  mCopyBtn.dataset.copy = '';
+  mPlate.classList.add('is-muted');
+  mResult.classList.add('is-empty');
+  if (state.lastError) {
+    mPlate.textContent = '인식하지 못했습니다';
+    mMeta.textContent = state.lastError;
+  } else {
+    mPlate.textContent = '인식 대기 중';
+    mMeta.textContent = '샘플·카메라·사진으로 번호판을 인식해 보세요';
+  }
+}
+
+function setMobileTab(tab) {
+  if (state.mtab === tab) return;
+  const prev = state.mtab;
+  state.mtab = tab;
+  appEl.dataset.mtab = tab;
+  mTabs.forEach((b) => {
+    const on = b.dataset.mtab === tab;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-selected', String(on));
+  });
+  // Leaving the scan tab pauses the live camera; coming back resumes it.
+  if (tab !== 'scan' && state.cameraOn) {
+    if (!state.cameraPaused) { state.mtabResume = true; setCameraPaused(true); }
+  } else if (tab === 'scan' && state.cameraOn && state.mtabResume) {
+    state.mtabResume = false;
+    setCameraPaused(false);
+  }
+  if (tab === 'history') renderList();
+  if (tab === 'scan' && prev !== 'scan') requestAnimationFrame(() => resizeOverlay());
 }
 
 /* ──────────────────────────── list rendering ───────────────────────── */
@@ -1031,6 +1146,8 @@ function updateActionButtons() {
   copyListBtn.disabled = !listCopyable;
   csvBtn.disabled = state.history.length === 0;
   clearHistBtn.disabled = state.history.length === 0;
+  if (mHistCount) mHistCount.textContent = String(state.history.length);
+  renderMobileResult();
 }
 
 /* ────────────────────────────── history ────────────────────────────── */
@@ -1331,8 +1448,14 @@ window.addEventListener('paste', async (ev) => {
 });
 
 document.querySelectorAll('.chip').forEach((btn) => {
-  btn.addEventListener('click', () => loadSample(btn));
+  btn.addEventListener('click', () => {
+    loadSample(btn);
+    // In the mobile samples tab, jump back to the scan screen to show the result.
+    if (state.mtab === 'samples') setMobileTab('scan');
+  });
 });
+
+mTabs.forEach((b) => b.addEventListener('click', () => setMobileTab(b.dataset.mtab)));
 
 retryBtn.addEventListener('click', () => boot());
 
